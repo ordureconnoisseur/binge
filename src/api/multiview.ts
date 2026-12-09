@@ -5,9 +5,11 @@
 // single source of truth is Stash's plugin config
 // (configuration.plugins.multiView.queue, a JSON string). localStorage
 // is only a fast local cache so the buttons can render synchronously; it
-// is always reconciled FROM config, and every write is a read-modify-
-// write of config so a concurrent change from another client is never
-// clobbered.
+// is always reconciled FROM config. Every change goes to the Multiview
+// plugin's backend (3.18 on), which reads the queue, makes the change and
+// saves it inside Stash in one request, under its lock, so a concurrent
+// change from another client is never clobbered. An older Multiview with
+// no backend gets a read-modify-write of config from here instead.
 //
 // Queue shape: JSON array. Each element is either a scene id (string) or
 // a filter slot ({ type: "filter", filter: {...} }). binge only ever
@@ -132,62 +134,130 @@ async function writeConfigQueue(queue: MultiviewQueueItem[]): Promise<void> {
 // optimistic change.
 let pendingWrites = 0;
 
+// The Multiview plugin's backend didn't run here (a Multiview older than
+// 3.18): don't ask again this session.
+let noBackend = false;
+
+// One change to the queue by the Multiview plugin's backend
+// (runPluginOperation): Stash reads the queue, makes the change and saves
+// it, in one request. Gives the queue it left (the stored one, when the
+// change had nothing to do), "failed" when the backend or the request
+// failed (nothing was written), or "no-backend" when Stash didn't run it:
+// any error that isn't the backend's own, which start "multiView:" (an
+// install without it says "empty exec value").
+async function changeQueue(
+    change: Record<string, unknown>,
+): Promise<MultiviewQueueItem[] | "failed" | "no-backend"> {
+    if (noBackend) return "no-backend";
+    let j: {
+        data?: { runPluginOperation?: { queue?: unknown } | null };
+        errors?: { message?: unknown }[];
+    };
+    try {
+        const r = await fetch("/graphql", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                query: 'mutation($args: Map) { runPluginOperation(plugin_id: "multiView", args: $args) }',
+                variables: { args: { change: JSON.stringify(change) } },
+            }),
+        });
+        if (!r.ok) return "failed";
+        j = await r.json();
+    } catch {
+        return "failed";
+    }
+    const out = j?.data?.runPluginOperation;
+    if (!j?.errors?.length && typeof out?.queue === "string") {
+        // The queue comes as JSON text, as stored.
+        try {
+            const a: unknown = JSON.parse(out.queue);
+            return Array.isArray(a) ? (a as MultiviewQueueItem[]) : "failed";
+        } catch {
+            return "failed";
+        }
+    }
+    const errors = (j?.errors ?? []).map((e) => String(e?.message ?? ""));
+    if (!errors.length || errors.some((m) => m.startsWith("multiView:")))
+        return "failed";
+    noBackend = true;
+    return "no-backend";
+}
+
 // Apply a set-membership intent (ensure sceneId present when `want`,
-// absent otherwise) to the LIVE config queue, with a read-back verify
-// and bounded retry. configurePlugin is last-write-wins with no
-// compare-and-swap, so a concurrent writer can clobber us between write
-// and read-back; we detect that (intent didn't stick) and re-apply
-// against the now-current queue. Idempotent set intents converge.
+// absent otherwise: every tile of it, as the Multiview plugin's Off) to the
+// stored queue: by the plugin's backend, which makes it inside Stash under
+// its lock, so no client's change is lost. Nothing to do (there already,
+// or the wall full) writes nothing; either way the cache takes the queue
+// the backend answered with.
 async function applyIntent(sceneId: string, want: boolean): Promise<void> {
     pendingWrites++;
     try {
-        for (let attempt = 0; attempt < 4; attempt++) {
-            let items: MultiviewQueueItem[];
-            try {
-                items = await fetchConfigQueue();
-            } catch {
-                return;
-            }
-            const present = items.includes(sceneId);
-            if (want === present) {
-                writeCache(items);
-                return;
-            }
-            if (want) {
-                if (items.length >= MULTIVIEW_MAX_QUEUE) {
-                    writeCache(items);
-                    return;
-                }
-                items.push(sceneId);
-            } else {
-                const k = items.indexOf(sceneId);
-                if (k >= 0) items.splice(k, 1);
-            }
-            try {
-                await writeConfigQueue(items);
-            } catch {
-                return;
-            }
-            let after: MultiviewQueueItem[];
-            try {
-                after = await fetchConfigQueue();
-            } catch {
-                writeCache(items);
-                return;
-            }
-            if (after.includes(sceneId) === want) {
-                writeCache(after);
-                return;
-            }
-            // Clobbered — loop and re-apply against the current queue.
+        const q = await changeQueue({ op: "toggleScene", id: sceneId, want });
+        if (q === "failed") return; // keep the cache; the poll catches up
+        if (q !== "no-backend") {
+            writeCache(q);
+            return;
         }
-        try {
-            writeCache(await fetchConfigQueue());
-        } catch {
-            /* keep cache */
-        }
+        await applyIntentDirect(sceneId, want);
     } finally {
         pendingWrites--;
+    }
+}
+
+// The same with no backend: read-modify-write of config, with a read-back
+// verify and bounded retry. configurePlugin is last-write-wins with no
+// compare-and-swap, so a concurrent writer can clobber us between write
+// and read-back; we detect that (intent didn't stick) and re-apply
+// against the now-current queue. Idempotent set intents converge.
+async function applyIntentDirect(
+    sceneId: string,
+    want: boolean,
+): Promise<void> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+        let items: MultiviewQueueItem[];
+        try {
+            items = await fetchConfigQueue();
+        } catch {
+            return;
+        }
+        const present = items.includes(sceneId);
+        if (want === present) {
+            writeCache(items);
+            return;
+        }
+        if (want) {
+            if (items.length >= MULTIVIEW_MAX_QUEUE) {
+                writeCache(items);
+                return;
+            }
+            items.push(sceneId);
+        } else {
+            const k = items.indexOf(sceneId);
+            if (k >= 0) items.splice(k, 1);
+        }
+        try {
+            await writeConfigQueue(items);
+        } catch {
+            return;
+        }
+        let after: MultiviewQueueItem[];
+        try {
+            after = await fetchConfigQueue();
+        } catch {
+            writeCache(items);
+            return;
+        }
+        if (after.includes(sceneId) === want) {
+            writeCache(after);
+            return;
+        }
+        // Clobbered — loop and re-apply against the current queue.
+    }
+    try {
+        writeCache(await fetchConfigQueue());
+    } catch {
+        /* keep cache */
     }
 }
 

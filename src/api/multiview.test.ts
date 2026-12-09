@@ -10,16 +10,57 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // against live config, and must preserve what it did not intend to touch.
 
 // A fake Stash whose config we can mutate mid-flight to simulate another
-// client writing at the worst possible moment.
-function fakeStash() {
+// client writing at the worst possible moment. Without `backend` it is a
+// Stash whose Multiview has no queue backend (older than 3.18): it answers
+// runPluginOperation as Stash does then, and binge falls back to its own
+// read-modify-write. With it, runPluginOperation makes a toggleScene as the
+// Multiview plugin's backend does (`backendError`: it fails instead).
+function fakeStash(opts: { backend?: boolean; backendError?: string } = {}) {
     const state: {
         queue: unknown[];
         writes: unknown[][];
+        changes: Record<string, unknown>[];
         onFetch?: () => void;
-    } = { queue: [], writes: [] };
+    } = { queue: [], writes: [], changes: [] };
+    const answer = (body: unknown) =>
+        ({ ok: true, json: async () => body }) as unknown as Response;
 
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? "{}"));
+        if (String(body.query).includes("runPluginOperation")) {
+            if (!opts.backend) {
+                return answer({
+                    errors: [{ message: "empty exec value" }],
+                    data: { runPluginOperation: null },
+                });
+            }
+            const c = JSON.parse(body.variables.args.change);
+            state.changes.push(c);
+            if (opts.backendError) {
+                return answer({
+                    errors: [{ message: opts.backendError }],
+                    data: { runPluginOperation: null },
+                });
+            }
+            const has = state.queue.includes(c.id);
+            let status = "skipped";
+            if (c.want && !has && state.queue.length < 16) {
+                state.queue = [...state.queue, c.id];
+                status = "written";
+            } else if (!c.want && has) {
+                state.queue = state.queue.filter((x) => x !== c.id);
+                status = "written";
+            }
+            return answer({
+                data: {
+                    runPluginOperation: {
+                        status,
+                        queue: JSON.stringify(state.queue),
+                        hit: status === "written" ? "{}" : null,
+                    },
+                },
+            });
+        }
         if (typeof body.query === "string" && body.query.includes("mutation")) {
             state.queue = JSON.parse(body.variables.input.queue);
             state.writes.push(state.queue);
@@ -405,5 +446,104 @@ describe("an unreadable queue", () => {
         expect(
             JSON.parse(localStorage.getItem(MULTIVIEW_STORAGE_KEY) ?? "null"),
         ).toEqual([]);
+    });
+});
+
+describe("with the Multiview plugin's queue backend", () => {
+    const cached = (key: string) =>
+        JSON.parse(localStorage.getItem(key) ?? "null");
+
+    it("sends the toggle as one change, and writes nothing itself", async () => {
+        const stash = fakeStash({ backend: true });
+        stash.queue = ["theirs-1", { type: "filter", filter: { tagId: "5" } }];
+        const { MULTIVIEW_STORAGE_KEY, toggleMultiviewQueueScene } =
+            await load();
+
+        expect(toggleMultiviewQueueScene("mine")).toBe(true);
+        await settle();
+
+        expect(stash.changes).toEqual([
+            { op: "toggleScene", id: "mine", want: true },
+        ]);
+        expect(stash.writes).toHaveLength(0);
+        expect(stash.queue).toEqual([
+            "theirs-1",
+            { type: "filter", filter: { tagId: "5" } },
+            "mine",
+        ]);
+        // The cache takes the queue the backend answered with, another client's scene too.
+        expect(cached(MULTIVIEW_STORAGE_KEY)).toEqual(stash.queue);
+    });
+
+    it("off takes the scene off", async () => {
+        const stash = fakeStash({ backend: true });
+        stash.queue = ["a", "b"];
+        const { MULTIVIEW_STORAGE_KEY, toggleMultiviewQueueScene } =
+            await load();
+        localStorage.setItem(MULTIVIEW_STORAGE_KEY, JSON.stringify(["a", "b"]));
+
+        expect(toggleMultiviewQueueScene("b")).toBe(false);
+        await settle();
+
+        expect(stash.changes).toEqual([
+            { op: "toggleScene", id: "b", want: false },
+        ]);
+        expect(stash.queue).toEqual(["a"]);
+        expect(cached(MULTIVIEW_STORAGE_KEY)).toEqual(["a"]);
+    });
+
+    it("nothing to do: the cache catches up with the stored queue", async () => {
+        const stash = fakeStash({ backend: true });
+        stash.queue = ["a", "theirs"];
+        const { MULTIVIEW_STORAGE_KEY, toggleMultiviewQueueScene } =
+            await load();
+        localStorage.setItem(MULTIVIEW_STORAGE_KEY, JSON.stringify([]));
+
+        toggleMultiviewQueueScene("a");
+        await settle();
+
+        expect(stash.queue).toEqual(["a", "theirs"]);
+        expect(cached(MULTIVIEW_STORAGE_KEY)).toEqual(["a", "theirs"]);
+    });
+
+    it("a backend that fails writes nothing, and nothing is written from here instead", async () => {
+        const stash = fakeStash({
+            backend: true,
+            backendError: "multiView: config read failed",
+        });
+        stash.queue = ["theirs-1", "theirs-2"];
+        const { toggleMultiviewQueueScene } = await load();
+
+        toggleMultiviewQueueScene("mine");
+        await settle();
+
+        expect(stash.changes).toHaveLength(1);
+        expect(stash.writes).toHaveLength(0);
+        expect(stash.queue).toEqual(["theirs-1", "theirs-2"]);
+    });
+
+    it("a Multiview without the backend is asked once, then changed from here", async () => {
+        const stash = fakeStash();
+        stash.queue = ["a"];
+        const seen: string[] = [];
+        const inner = globalThis.fetch as typeof fetch;
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async (url: string, init?: RequestInit) => {
+                seen.push(String(init?.body ?? ""));
+                return inner(url, init);
+            }),
+        );
+        const { toggleMultiviewQueueScene } = await load();
+
+        toggleMultiviewQueueScene("b");
+        await settle();
+        toggleMultiviewQueueScene("c");
+        await settle();
+
+        expect(
+            seen.filter((b) => b.includes("runPluginOperation")),
+        ).toHaveLength(1);
+        expect(stash.queue).toEqual(["a", "b", "c"]);
     });
 });
